@@ -287,8 +287,9 @@ impl BatchCoalescer {
     /// enough to process directly without coalescing.
     ///
     /// If `Some(limit)`, batches larger than this limit will bypass coalescing
-    /// when there is no buffered data, or when the previously buffered data
-    /// already exceeds this limit.
+    /// when there is no buffered data, when the previously buffered data
+    /// already exceeds this limit, or when merging them would exceed
+    /// `target_batch_size` (which would split the incoming batch).
     ///
     /// If `None`, all batches will be coalesced according to the
     /// target_batch_size.
@@ -650,22 +651,22 @@ impl BatchCoalescer {
         //   Result: [330], [900] - prevents merge into [1230] which would be too large
 
         // =============================================================================
-        // CASE 3: Small buffer + large batch → Normal coalescing (no bypass)
+        // CASE 3: Small buffer + large batch that fits in target_batch_size → Normal coalescing
         // =============================================================================
-        // When buffer is small enough, we still merge to maintain efficiency
+        // When the buffer is small enough AND merging does not exceed target_batch_size,
+        // coalesce without splitting. After merging, buffered_rows is either 0 or > limit,
+        // so the next large batch will bypass via Case 1 or Case 2.
         // Example: target_batch_size=1000, biggest_coalesce_batch_size=Some(500)
-        // Input: [300, 1200]
+        // Input: [300, 600]
         //
         // Step 1: push_batch([300])
         //   → batch_size=300 <= 500, normal path
         //   → buffer: [300], buffered_rows=300
         //
-        // Step 2: push_batch([1200])
-        //   → batch_size=1200 > 500, large batch path
-        //   → buffered_rows=300 <= 500 → Case 3: normal merge
-        //   → buffer: [300, 1200] (1500 total)
-        //   → 1500 > target_batch_size → split: output [1000], buffer [500]
-        //   Result: [1000], [500] - normal split/merge behavior maintained
+        // Step 2: push_batch([600])
+        //   → batch_size=600 > 500, large batch path
+        //   → buffered_rows=300 <= 500 and 300 + 600 <= 1000 → Case 3: normal merge
+        //   → buffer: [300, 600] (900 total, > 500 so next large batch triggers Case 2)
 
         // =============================================================================
         // Comparison: Default vs Optimized Behavior
@@ -722,20 +723,20 @@ impl BatchCoalescer {
                 return Ok(());
             }
 
-            // Case 2: Buffer too large - flush then emit to avoid oversized merge
-            // Example: [850] + [1200] → output [850], then output [1200]
-            // This prevents creating batches much larger than both target_batch_size
-            // and biggest_coalesce_batch_size, which could cause memory issues
-            if self.buffered_rows > limit {
+            // Case 2: Buffer already exceeds limit, or merging would overflow
+            // target_batch_size and split the incoming large batch - flush then bypass.
+            // Avoiding splits prevents a small residual from staying <= limit and
+            // trapping every subsequent full-sized batch in Case 3.
+            if self.buffered_rows > limit
+                || self.buffered_rows.saturating_add(batch_size) > self.target_batch_size
+            {
                 self.finish_buffered_batch()?;
                 self.completed.push_back(batch);
                 return Ok(());
             }
 
-            // Case 3: Small buffer - proceed with normal coalescing
-            // Example: [300] + [1200] → split and merge normally
-            // This ensures small batches still get properly coalesced
-            // while allowing some controlled growth beyond the limit
+            // Case 3: Small buffer + large batch fitting within target_batch_size -
+            // coalesce without splitting so buffered_rows becomes 0 or > limit.
         }
 
         let (_schema, arrays, mut num_rows) = batch.into_parts();
@@ -2805,49 +2806,46 @@ mod tests {
 
     #[test]
     fn test_biggest_coalesce_batch_size_first_large_then_consecutive_bypass() {
-        // Test the new consecutive large batch bypass behavior
-        // Pattern: small batches -> first large batch (coalesced) -> consecutive large batches (bypass)
+        // Small batch followed by a large batch that fits in target_batch_size coalesces,
+        // then consecutive large batches bypass.
         let mut coalescer = BatchCoalescer::new(
             Arc::new(Schema::new(vec![Field::new("c0", DataType::Int32, false)])),
-            100,
+            300,
         );
         coalescer.set_biggest_coalesce_batch_size(Some(200));
 
         let small_batch = create_test_batch(50);
 
-        // Push small batch first to create buffered data
         coalescer.push_batch(small_batch).unwrap();
         assert_eq!(coalescer.get_buffered_rows(), 50);
         assert!(!coalescer.has_completed_batch());
 
-        // Push first large batch - should go through normal coalescing due to buffered data
+        // 50 + 250 == target_batch_size (300), so it coalesces without splitting.
         let large_batch1 = create_test_batch(250);
         coalescer.push_batch(large_batch1).unwrap();
 
-        // 50 + 250 = 300 -> 3 complete batches of 100, 0 rows buffered
         let mut completed_batches = vec![];
         while let Some(batch) = coalescer.next_completed_batch() {
             completed_batches.push(batch);
         }
-        assert_eq!(completed_batches.len(), 3);
+        assert_eq!(completed_batches.len(), 1);
+        assert_eq!(completed_batches[0].num_rows(), 300);
         assert_eq!(coalescer.get_buffered_rows(), 0);
 
-        // Now push consecutive large batches - they should bypass
+        // Consecutive large batches bypass with original sizes.
         let large_batch2 = create_test_batch(300);
         let large_batch3 = create_test_batch(400);
 
-        // Push second large batch - should bypass since it's consecutive and buffer is empty
         coalescer.push_batch(large_batch2).unwrap();
         assert!(coalescer.has_completed_batch());
         let output = coalescer.next_completed_batch().unwrap();
-        assert_eq!(output.num_rows(), 300); // bypassed with original size
+        assert_eq!(output.num_rows(), 300);
         assert_eq!(coalescer.get_buffered_rows(), 0);
 
-        // Push third large batch - should also bypass
         coalescer.push_batch(large_batch3).unwrap();
         assert!(coalescer.has_completed_batch());
         let output = coalescer.next_completed_batch().unwrap();
-        assert_eq!(output.num_rows(), 400); // bypassed with original size
+        assert_eq!(output.num_rows(), 400);
         assert_eq!(coalescer.get_buffered_rows(), 0);
     }
 
@@ -2870,37 +2868,25 @@ mod tests {
 
     #[test]
     fn test_biggest_coalesce_batch_size_with_buffered_data_no_bypass() {
-        // Test that when there is buffered data, large batches do NOT bypass (unless consecutive)
+        // When buffered_rows <= limit and buffered_rows + batch_size <= target_batch_size,
+        // the large batch coalesces without splitting.
         let mut coalescer = BatchCoalescer::new(
             Arc::new(Schema::new(vec![Field::new("c0", DataType::Int32, false)])),
-            100,
+            400,
         );
         coalescer.set_biggest_coalesce_batch_size(Some(200));
 
-        // Add some buffered data first
         let small_batch = create_test_batch(30);
         coalescer.push_batch(small_batch.clone()).unwrap();
         coalescer.push_batch(small_batch).unwrap();
         assert_eq!(coalescer.get_buffered_rows(), 60);
 
-        // Push large batch that would normally bypass, but shouldn't because buffered_rows > 0
         let large_batch = create_test_batch(250);
         coalescer.push_batch(large_batch).unwrap();
 
-        // The large batch should be processed through normal coalescing logic
-        // Total: 60 (buffered) + 250 (new) = 310 rows
-        // Output: 3 complete batches of 100 rows each, 10 rows remain buffered
-
-        let mut completed_batches = vec![];
-        while let Some(batch) = coalescer.next_completed_batch() {
-            completed_batches.push(batch);
-        }
-
-        assert_eq!(completed_batches.len(), 3);
-        for batch in &completed_batches {
-            assert_eq!(batch.num_rows(), 100);
-        }
-        assert_eq!(coalescer.get_buffered_rows(), 10);
+        // 60 + 250 = 310 <= 400: merged into buffer (now > limit so next large batch flushes).
+        assert!(!coalescer.has_completed_batch());
+        assert_eq!(coalescer.get_buffered_rows(), 310);
     }
 
     #[test]
@@ -2923,42 +2909,39 @@ mod tests {
 
     #[test]
     fn test_biggest_coalesce_batch_size_bypass_only_when_no_buffer() {
-        // Test that bypass only occurs when buffered_rows == 0
+        // A large batch bypasses with an empty buffer; when a small buffer is present,
+        // it coalesces if buffered + incoming fits in target_batch_size, and flushes +
+        // bypasses if merging would overflow target_batch_size.
         let mut coalescer = BatchCoalescer::new(
             Arc::new(Schema::new(vec![Field::new("c0", DataType::Int32, false)])),
             100,
         );
         coalescer.set_biggest_coalesce_batch_size(Some(200));
 
-        // First, push a large batch with no buffered data - should bypass
         let large_batch = create_test_batch(300);
         coalescer.push_batch(large_batch.clone()).unwrap();
 
         assert!(coalescer.has_completed_batch());
         let output = coalescer.next_completed_batch().unwrap();
-        assert_eq!(output.num_rows(), 300); // bypassed
+        assert_eq!(output.num_rows(), 300);
         assert_eq!(coalescer.get_buffered_rows(), 0);
 
-        // Now add some buffered data
         let small_batch = create_test_batch(50);
         coalescer.push_batch(small_batch).unwrap();
         assert_eq!(coalescer.get_buffered_rows(), 50);
 
-        // Push the same large batch again - should NOT bypass this time (not consecutive)
+        // 50 + 300 > target_batch_size (100): flush buffered 50, bypass 300 intact.
         coalescer.push_batch(large_batch).unwrap();
 
-        // Should process through normal coalescing: 50 + 300 = 350 rows
-        // Output: 3 complete batches of 100 rows, 50 rows buffered
         let mut completed_batches = vec![];
         while let Some(batch) = coalescer.next_completed_batch() {
             completed_batches.push(batch);
         }
 
-        assert_eq!(completed_batches.len(), 3);
-        for batch in &completed_batches {
-            assert_eq!(batch.num_rows(), 100);
-        }
-        assert_eq!(coalescer.get_buffered_rows(), 50);
+        assert_eq!(completed_batches.len(), 2);
+        assert_eq!(completed_batches[0].num_rows(), 50);
+        assert_eq!(completed_batches[1].num_rows(), 300);
+        assert_eq!(coalescer.get_buffered_rows(), 0);
     }
 
     #[test]
@@ -3079,40 +3062,185 @@ mod tests {
 
     #[test]
     fn test_biggest_coalesce_batch_size_reset_consecutive_on_small_batch() {
-        // Test that small batches reset the consecutive large batch tracking
+        // A small batch after bypassed large batches is absorbed by a subsequent large batch
+        // when buffered + incoming <= target_batch_size.
         let mut coalescer = BatchCoalescer::new(
             Arc::new(Schema::new(vec![Field::new("c0", DataType::Int32, false)])),
-            100,
+            400,
         );
         coalescer.set_biggest_coalesce_batch_size(Some(200));
 
-        // Push first large batch - should bypass (no buffered data)
         coalescer.push_batch(create_test_batch(300)).unwrap();
         let output = coalescer.next_completed_batch().unwrap();
         assert_eq!(output.num_rows(), 300);
 
-        // Push second large batch - should bypass (consecutive)
         coalescer.push_batch(create_test_batch(400)).unwrap();
         let output = coalescer.next_completed_batch().unwrap();
         assert_eq!(output.num_rows(), 400);
 
-        // Push small batch - resets consecutive tracking
         coalescer.push_batch(create_test_batch(50)).unwrap();
         assert_eq!(coalescer.get_buffered_rows(), 50);
 
-        // Push large batch again - should NOT bypass due to buffered data
+        // 50 + 350 == target_batch_size (400): coalesces into one 400-row batch.
         coalescer.push_batch(create_test_batch(350)).unwrap();
 
-        // Should coalesce: 50 + 350 = 400 -> 4 complete batches of 100
         let mut outputs = vec![];
         while let Some(batch) = coalescer.next_completed_batch() {
             outputs.push(batch);
         }
-        assert_eq!(outputs.len(), 4);
-        for batch in outputs {
-            assert_eq!(batch.num_rows(), 100);
-        }
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(outputs[0].num_rows(), 400);
         assert_eq!(coalescer.get_buffered_rows(), 0);
+    }
+
+    fn string_view_batch_with_shared_oversized_buffer(num_rows: usize) -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "s",
+            DataType::Utf8View,
+            false,
+        )]));
+        // Simulate a Parquet page buffer shared across several batches so that
+        // buffer.capacity() > 2 * total_buffer_bytes_used() even at 100% selectivity.
+        let total_rows = num_rows.max(1) * 4;
+        let mut builder = StringViewBuilder::new();
+        for i in 0..total_rows {
+            builder.append_value(format!("https://example.com/path/item/{i:08}"));
+        }
+        let full = builder.finish();
+        let sliced = full.slice(0, num_rows);
+        assert!(
+            sliced
+                .data_buffers()
+                .iter()
+                .map(|b| b.capacity())
+                .sum::<usize>()
+                > sliced.total_buffer_bytes_used() * 2
+        );
+        RecordBatch::try_new(schema, vec![Arc::new(sliced)]).unwrap()
+    }
+
+    #[test]
+    fn test_biggest_coalesce_batch_size_flushes_when_large_batch_would_split() {
+        let residual = string_view_batch_with_shared_oversized_buffer(576);
+        let full1 = string_view_batch_with_shared_oversized_buffer(8192);
+        let near_full = string_view_batch_with_shared_oversized_buffer(8191);
+        let full2 = string_view_batch_with_shared_oversized_buffer(8192);
+
+        let full1_buf = full1.column(0).as_string_view().data_buffers()[0].as_ptr();
+        let near_full_buf = near_full.column(0).as_string_view().data_buffers()[0].as_ptr();
+        let full2_buf = full2.column(0).as_string_view().data_buffers()[0].as_ptr();
+
+        let mut coalescer = BatchCoalescer::new(residual.schema(), 8192)
+            .with_biggest_coalesce_batch_size(Some(4096));
+
+        coalescer.push_batch(residual).unwrap();
+        assert_eq!(coalescer.get_buffered_rows(), 576);
+        assert!(!coalescer.has_completed_batch());
+
+        // 576 + 8192 > 8192: flush residual [576] and pass [8192] through zero-copy.
+        coalescer.push_batch(full1).unwrap();
+        let out0 = coalescer.next_completed_batch().unwrap();
+        let out1 = coalescer.next_completed_batch().unwrap();
+        assert_eq!(out0.num_rows(), 576);
+        assert_eq!(out1.num_rows(), 8192);
+        assert!(std::ptr::addr_eq(
+            out1.column(0).as_string_view().data_buffers()[0].as_ptr(),
+            full1_buf,
+        ));
+        assert_eq!(coalescer.get_buffered_rows(), 0);
+
+        // Subsequent large batches hit Case 1 zero-copy as well.
+        coalescer.push_batch(near_full).unwrap();
+        let out2 = coalescer.next_completed_batch().unwrap();
+        assert_eq!(out2.num_rows(), 8191);
+        assert!(std::ptr::addr_eq(
+            out2.column(0).as_string_view().data_buffers()[0].as_ptr(),
+            near_full_buf,
+        ));
+
+        coalescer.push_batch(full2).unwrap();
+        let out3 = coalescer.next_completed_batch().unwrap();
+        assert_eq!(out3.num_rows(), 8192);
+        assert!(std::ptr::addr_eq(
+            out3.column(0).as_string_view().data_buffers()[0].as_ptr(),
+            full2_buf,
+        ));
+        assert_eq!(coalescer.get_buffered_rows(), 0);
+    }
+
+    #[test]
+    fn test_biggest_coalesce_batch_size_alternating_full_and_tail_batches() {
+        let first = string_view_batch_with_shared_oversized_buffer(8192);
+        let mut coalescer =
+            BatchCoalescer::new(first.schema(), 8192).with_biggest_coalesce_batch_size(Some(4096));
+        let first_buf = first.column(0).as_string_view().data_buffers()[0].as_ptr();
+        coalescer.push_batch(first).unwrap();
+        let out = coalescer.next_completed_batch().unwrap();
+        assert_eq!(out.num_rows(), 8192);
+        assert!(std::ptr::addr_eq(
+            out.column(0).as_string_view().data_buffers()[0].as_ptr(),
+            first_buf,
+        ));
+
+        for _ in 0..3 {
+            let tail = string_view_batch_with_shared_oversized_buffer(576);
+            let full = string_view_batch_with_shared_oversized_buffer(8192);
+            let full_buf = full.column(0).as_string_view().data_buffers()[0].as_ptr();
+
+            coalescer.push_batch(tail).unwrap();
+            assert_eq!(coalescer.get_buffered_rows(), 576);
+
+            coalescer.push_batch(full).unwrap();
+            let flushed = coalescer.next_completed_batch().unwrap();
+            let bypassed = coalescer.next_completed_batch().unwrap();
+            assert_eq!(flushed.num_rows(), 576);
+            assert_eq!(bypassed.num_rows(), 8192);
+            assert!(std::ptr::addr_eq(
+                bypassed.column(0).as_string_view().data_buffers()[0].as_ptr(),
+                full_buf,
+            ));
+            assert_eq!(coalescer.get_buffered_rows(), 0);
+        }
+    }
+
+    #[test]
+    fn test_push_batch_with_filter_high_selectivity_avoids_copying_string_views() {
+        let residual = string_view_batch_with_shared_oversized_buffer(576);
+        let full = string_view_batch_with_shared_oversized_buffer(8192);
+        let near_full = string_view_batch_with_shared_oversized_buffer(8192);
+
+        let full_buf = full.column(0).as_string_view().data_buffers()[0].as_ptr();
+        let near_full_buf = near_full.column(0).as_string_view().data_buffers()[0].as_ptr();
+
+        let all_true = BooleanArray::from(vec![true; 8192]);
+        let almost_all_true = BooleanArray::from((0..8192).map(|i| i != 42).collect::<Vec<_>>());
+
+        let mut coalescer = BatchCoalescer::new(residual.schema(), 8192)
+            .with_biggest_coalesce_batch_size(Some(4096));
+
+        coalescer.push_batch(residual).unwrap();
+
+        // 100% filter bypasses filter_record_batch and flushes residual before zero-copy passthrough.
+        coalescer.push_batch_with_filter(full, &all_true).unwrap();
+        let out0 = coalescer.next_completed_batch().unwrap();
+        let out1 = coalescer.next_completed_batch().unwrap();
+        assert_eq!(out0.num_rows(), 576);
+        assert_eq!(out1.num_rows(), 8192);
+        assert!(std::ptr::addr_eq(
+            out1.column(0).as_string_view().data_buffers()[0].as_ptr(),
+            full_buf,
+        ));
+
+        // 99.99% filter keeps the source data buffer without deep-copying strings.
+        coalescer
+            .push_batch_with_filter(near_full, &almost_all_true)
+            .unwrap();
+        let out2 = coalescer.next_completed_batch().unwrap();
+        assert_eq!(out2.num_rows(), 8191);
+        assert!(std::ptr::addr_eq(
+            out2.column(0).as_string_view().data_buffers()[0].as_ptr(),
+            near_full_buf,
+        ));
     }
 
     #[test]
@@ -3633,6 +3761,51 @@ mod tests {
             retained_size < max_expected_size,
             "retained {retained_size} bytes; expected under {max_expected_size}",
         );
+    }
+
+    #[test]
+    fn test_push_batch_with_filter_sparse_byte_view_bounded_size() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "v",
+            DataType::BinaryView,
+            false,
+        )]));
+        let rows_per_batch = 2048;
+        let num_batches = 64;
+        let target_batch_size = 4 * num_batches;
+        let mut coalescer = BatchCoalescer::new(Arc::clone(&schema), target_batch_size);
+        let filter =
+            BooleanArray::from((0..rows_per_batch).map(|row| row == 0).collect::<Vec<_>>());
+        let mut expected_batches = Vec::with_capacity(num_batches);
+
+        for batch_idx in 0..num_batches {
+            let values: Vec<Vec<u8>> = (0..rows_per_batch)
+                .map(|row| {
+                    format!("batch={batch_idx:04} row={row:04} padding padding padding")
+                        .into_bytes()
+                })
+                .collect();
+            let array = BinaryViewArray::from_iter(values.iter().map(|v| Some(v.as_slice())));
+            assert!(
+                !array.data_buffers().is_empty(),
+                "need non-inline views to exercise the sparse path"
+            );
+            let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(array)]).unwrap();
+            expected_batches.push(filter_record_batch(&batch, &filter).unwrap());
+            coalescer.push_batch_with_filter(batch, &filter).unwrap();
+        }
+
+        let max_expected_size = 256 * 1024;
+        let retained_size = coalescer.size();
+        assert!(
+            retained_size < max_expected_size,
+            "retained {retained_size} bytes; expected under {max_expected_size}",
+        );
+
+        coalescer.finish_buffered_batch().unwrap();
+        let actual = coalescer.next_completed_batch().unwrap();
+        let expected = concat_batches(&schema, &expected_batches).unwrap();
+        assert_eq!(actual, expected);
     }
 
     #[test]
